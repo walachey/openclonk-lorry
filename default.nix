@@ -24,6 +24,12 @@ let
         --replace-fail "version='dev'" "version='${version}'"
     '';
 
+    dependencies = with python3Packages; [
+      flask
+      markdown
+    ];
+
+    pyproject = true;
     build-system = with python3Packages; [ setuptools ];
   };
   is-safe-url = python3Packages.buildPythonPackage rec {
@@ -35,11 +41,7 @@ let
       hash = "sha256-13YYb2h3IR2u/eahjaHfUg3phaWCspPnqiTqHfHNWrs=";
     };
 
-    dependencies = with python3Packages; [
-      flask
-      markdown
-    ];
-
+    pyproject = true;
     build-system = with python3Packages; [ setuptools ];
   };
 in
@@ -53,6 +55,7 @@ python3Packages.buildPythonPackage {
     ln -s "${configFile}" lorryserver/config.py
   '';
 
+  pyproject = true;
   build-system = with python3Packages; [ setuptools ];
 
   dependencies = with python3Packages; [
