@@ -46,7 +46,7 @@ let
   };
 in
 python3Packages.buildPythonPackage {
-  pname = "lorry";
+  pname = "openclonk-lorry";
   version = "0.1";
 
   src = ./.;
