@@ -24,6 +24,23 @@ class TestResourceManager:
 		with pytest.raises(ValueError):
 			manager.ensure_resource_path_valid("abcdef", exist_ok=False)
 
+	@pytest.mark.xfail(reason="Known bug: a partially written file is treated as if it was complete")
+	def test_interrupted_write(self, manager, tmp_path):
+		content = b"x" * (2 ** 16 + 1)
+
+		class BrokenStream(io.BytesIO):
+			def read(self, *args):
+				if self.tell() > 0:
+					raise OSError("disk full")
+				return super().read(*args)
+
+		with pytest.raises(OSError):
+			manager.store_from_file_storage("abcdef", BrokenStream(content))
+		manager.store_from_file_storage("abcdef", io.BytesIO(content))
+
+		assert manager.get_resource("abcdef").read() == content
+		assert [p.name for p in tmp_path.rglob("*") if p.is_file()] == ["abcdef"]
+
 	def test_remove_cleans_up_empty_directories(self, manager, tmp_path):
 		manager.store_from_file_storage("abcdef", io.BytesIO(b"1"))
 		manager.store_from_file_storage("abcd00", io.BytesIO(b"2"))

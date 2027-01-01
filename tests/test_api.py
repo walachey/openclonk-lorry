@@ -5,10 +5,11 @@ Released versions of the game rely on this format. Do not change these tests wit
 import datetime
 import hashlib
 import uuid
+import xml.etree.ElementTree as ElementTree
 
 import pytest
 
-from conftest import DESCRIPTION, parse_xml
+from conftest import DESCRIPTION, parse_xml, stored_files
 
 
 def titles(response):
@@ -94,6 +95,56 @@ class TestPackageList:
 		assert titles(client.get("/api/uploads?tags=openclonk-9&sort=title")) == ["Both", "Only version"]
 		assert titles(client.get("/api/uploads?tags=unknown")) == []
 
+	@pytest.mark.xfail(reason="Known bug: an empty filter matches nothing")
+	@pytest.mark.parametrize("query", ["q=", "tags="])
+	def test_empty_filters_are_ignored(self, client, make_package, query):
+		make_package("Caedes")
+		assert titles(client.get("/api/uploads?" + query)) == ["Caedes"]
+
+	@pytest.mark.xfail(reason="Known bug: PostgreSQL does not accept NUL characters", raises=ValueError)
+	def test_nul_character_in_tags(self, client):
+		assert client.get("/api/uploads?tags=%00").status_code in (200, 400)
+
+	@pytest.mark.xfail(reason="Known bug: characters that are not allowed in XML are not removed", raises=ElementTree.ParseError)
+	@pytest.mark.parametrize("character", ["\x01", "\x1b", "\ufffe"])
+	def test_control_characters(self, client, make_package, character):
+		"""The parser of the game accepts them, but others reject the whole list because of a single package."""
+		make_package("Bad{}title".format(character))
+		assert len(titles(client.get("/api/uploads"))) == 1
+
+	@pytest.mark.xfail(reason="Known bug: additional queries for every package")
+	@pytest.mark.parametrize("path", ["/api/uploads", "/api/uploads?tags=melee&limit=1"])
+	def test_number_of_queries_is_constant(self, client, make_package, count_queries, clear_cache, path):
+		make_package(tags=["melee"])
+		before = count_queries(client, path)
+		for _ in range(5):
+			make_package(tags=["melee"])
+		clear_cache()
+		assert count_queries(client, path) == before
+
+	@pytest.fixture
+	def set_timezone(self, app):
+		"""Returns a function that changes the time zone of the database server."""
+		from lorryserver.db import models
+
+		def do_set(timezone):
+			with app.app_context():
+				models.db.session.execute(models.db.text("ALTER ROLE lorry SET timezone = '{}'".format(timezone)))
+				models.db.session.commit()
+				# Only affects new connections.
+				models.db.engine.dispose()
+		yield do_set
+		do_set("UTC")
+
+	@pytest.mark.xfail(reason="Known bug: uses the time zone of the database server")
+	def test_date_format_does_not_depend_on_timezone(self, client, make_package, set_timezone):
+		"""The game compares dates as strings, so all mods would be shown as outdated after the time zone has changed."""
+		make_package(modification_date=datetime.datetime(2026, 7, 1, tzinfo=datetime.timezone.utc))
+		set_timezone("UTC")
+		before = parse_xml(client.get("/api/uploads")).findtext("resources/item/updatedAt")
+		set_timezone("Europe/Berlin")
+		assert parse_xml(client.get("/api/uploads")).findtext("resources/item/updatedAt") == before
+
 
 class TestSearch:
 	@pytest.fixture(autouse=True)
@@ -172,3 +223,20 @@ class TestDownload:
 	@pytest.mark.parametrize("file_id", ["invalid", uuid.UUID(int=1).hex])
 	def test_unknown_file(self, client, file_id):
 		assert client.get("/api/files/" + file_id).status_code == 404
+
+	@pytest.mark.xfail(reason="Known bug: not handled", raises=FileNotFoundError)
+	def test_file_missing_on_disk(self, app, client, make_package):
+		from lorryserver.utils.resources import resource_manager
+		package_id = make_package(files={"A.ocs": b"a"})
+		file_id = parse_xml(client.get("/api/uploads/" + package_id)).findtext("files/item/id")
+		for name in stored_files(app):
+			resource_manager.remove_resource(name)
+		assert client.get("/api/files/" + file_id).status_code == 404
+
+
+@pytest.mark.xfail(reason="Known bug: all errors are treated like an unknown ID")
+@pytest.mark.parametrize("path", ["/api/uploads/{}", "/api/files/{}", "/uploads/{}"])
+def test_database_errors_are_reported(client, break_database, path):
+	"""Otherwise, existing packages seem to be gone while the database is not available."""
+	break_database()
+	assert client.get(path.format(uuid.UUID(int=1).hex)).status_code >= 500

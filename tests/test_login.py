@@ -81,6 +81,17 @@ def test_wrong_nonce(app, client):
 	assert get_users(app) == []
 
 
+def test_signature_with_special_characters(client):
+	query = dict(sso_response(nonce=start_login(client), external_id=42, username="Wipf"), sig="ä")
+	assert client.get("/login", query_string=query).status_code == 403
+
+
+@pytest.mark.xfail(reason="Known bug: not handled", raises=KeyError)
+def test_incomplete_response(client):
+	"""This is also what happens when someone sends the request for the SSO service back to Lorry."""
+	assert client.get("/login", query_string=sso_response(nonce=start_login(client))).status_code in (400, 403)
+
+
 def test_response_without_request(client):
 	response = client.get("/login", query_string=sso_response(nonce="any", external_id=42, username="Wipf"))
 	assert response.status_code == 403

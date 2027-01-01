@@ -1,3 +1,5 @@
+import pathlib
+import re
 import uuid
 
 import pytest
@@ -46,6 +48,30 @@ class TestOverview:
 	def test_limit_of_zero(self, client):
 		assert client.get("/?limit=0").status_code < 500
 
+	@pytest.mark.xfail(reason="Known bug: negative values are not rejected")
+	@pytest.mark.parametrize("query", ["limit=-1", "skip=-5&limit=2"])
+	def test_negative_page_numbers(self, client, make_package, query):
+		for title in "ABC":
+			make_package(title)
+		assert not re.search(r"Page (-\d+ of|\d+ of -)", client.get("/?" + query).text)
+
+	@pytest.mark.xfail(reason="Known bug: additional queries for every package")
+	def test_number_of_queries_is_constant(self, client, make_package, count_queries, clear_cache):
+		make_package()
+		before = count_queries(client, "/")
+		for _ in range(5):
+			make_package()
+		clear_cache()
+		assert count_queries(client, "/") == before
+
+
+# Not strict, because developers can put the file there themselves.
+@pytest.mark.xfail(reason="Known bug: GUIIcons.png is not part of the repository", strict=False)
+def test_images_in_stylesheet_exist(app, client):
+	stylesheet = pathlib.Path(app.static_folder, "base.css").read_text()
+	for image in set(re.findall(r"url\((.+?)\)", stylesheet)):
+		assert client.get("/static/" + image).status_code == 200, image
+
 
 class TestPackageDetails:
 	def test_contents(self, client, make_package):
@@ -70,6 +96,15 @@ class TestPackageDetails:
 		package_id = make_package(script, author=script, description=script, long_description=script)
 		assert script not in client.get("/uploads/" + package_id).text
 		assert script not in client.get("/").text
+
+	def test_links_in_long_description(self, client, make_package):
+		package_id = make_package(long_description="[Forum](https://forum.openclonk.org/)")
+		assert '<a href="https://forum.openclonk.org/"' in client.get("/uploads/" + package_id).text
+
+	@pytest.mark.xfail(reason="Known bug: the text is already escaped before it is converted from Markdown")
+	@pytest.mark.parametrize("text, expected", [("`a < b`", "<code>a &lt; b</code>"), ("> Quote", "<blockquote>")])
+	def test_special_characters_in_long_description(self, client, make_package, text, expected):
+		assert expected in client.get("/uploads/" + make_package(long_description=text)).text
 
 	def test_update_button(self, client, user_client, moderator_client, make_user, login, make_package):
 		package_id = make_package()
@@ -97,6 +132,10 @@ class TestTagSuggestions:
 	def test_automatic_tags_are_not_suggested(self, user_client, make_package):
 		make_package(tags=[".scenario"])
 		assert self.get(user_client, "scen") == ["scen"]
+
+	@pytest.mark.xfail(reason="Known bug: not handled", raises=TypeError)
+	def test_missing_parameter(self, user_client):
+		assert user_client.get("/fetch_tag_suggestion").status_code in (200, 400)
 
 	def test_needs_login(self, client):
 		assert client.get("/fetch_tag_suggestion?tag=x").status_code == 401

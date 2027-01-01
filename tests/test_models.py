@@ -1,4 +1,5 @@
 import pytest
+import sqlalchemy
 
 from conftest import get_package
 from lorryserver.db import models
@@ -43,6 +44,15 @@ def test_is_dependent_on(app, make_package):
 		assert middle.is_dependent_on(library)
 		assert top.is_dependent_on(library)
 		assert not library.is_dependent_on(top)
+
+
+@pytest.mark.xfail(reason="Known bug: no constraint, so that simultaneous requests can create duplicates")
+@pytest.mark.parametrize("model, fields", [(models.User, dict(external_id=1, name="Wipf")), (models.Tag, dict(title="melee"))])
+def test_unique(app, model, fields):
+	with app.app_context():
+		models.db.session.add_all([model(**fields), model(**fields)])
+		with pytest.raises(sqlalchemy.exc.IntegrityError):
+			models.db.session.commit()
 
 
 def test_init_from_path(app, tmp_path):

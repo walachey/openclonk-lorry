@@ -7,8 +7,10 @@ database can be touched.
 import io
 import os
 import pathlib
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import types
 import xml.etree.ElementTree as ElementTree
@@ -130,7 +132,7 @@ def make_user(app):
 			user = models.User(name=name, external_id=next(counter), is_moderator=is_moderator)
 			models.db.session.add(user)
 			models.db.session.commit()
-			return types.SimpleNamespace(id=user.id, name=name, external_id=user.external_id)
+			return types.SimpleNamespace(id=user.id, name=name, external_id=user.external_id, session_id=user.get_id())
 	return make
 
 
@@ -140,7 +142,7 @@ def login(app):
 	def do_login(user):
 		client = app.test_client()
 		with client.session_transaction() as session:
-			session["_user_id"] = str(user.id)
+			session["_user_id"] = user.session_id
 			session["_fresh"] = True
 		return client
 	return do_login
@@ -184,6 +186,68 @@ def make_package(app, user):
 			models.db.session.commit()
 			return package.id.hex
 	return make
+
+
+@pytest.fixture
+def starts(tmp_path):
+	"""Returns a function that checks whether the application starts with these settings in a new process. The ones
+	below that are not given have the value from defaultconfig.py.
+	"""
+	repository = pathlib.Path(__file__).parent.parent
+	defaults = runpy.run_path(str(repository / "lorryserver" / "defaultconfig.py"))
+
+	def do_start(**settings):
+		# All of them are written, so that a config.py of the developer has no influence.
+		for key in ("SECRET_KEY", "SSO_ENDPOINT", "SSO_HMAC_SECRET", "CACHE_TYPE"):
+			settings.setdefault(key, defaults.get(key))
+		settings.update(DEBUG=False, SQLALCHEMY_DATABASE_URI="postgresql://", RESOURCES_PATH=str(tmp_path))
+		config_file = tmp_path / "config.py"
+		config_file.write_text("\n".join("{} = {!r}".format(*item) for item in settings.items()))
+		process = subprocess.run([sys.executable, "-c", "import lorryserver"], cwd=repository,
+									env=dict(os.environ, LORRY_CONFIG=str(config_file)), stderr=subprocess.DEVNULL)
+		return process.returncode == 0
+	return do_start
+
+
+@pytest.fixture
+def count_queries(app):
+	"""Returns a function that counts the SQL queries during a request."""
+	import sqlalchemy
+	from lorryserver.db import models
+	with app.app_context():
+		engine = models.db.engine
+
+	def do_count(client, path):
+		queries = []
+
+		def on_execute(connection, cursor, statement, *args):
+			queries.append(statement)
+		sqlalchemy.event.listen(engine, "before_cursor_execute", on_execute)
+		try:
+			assert client.get(path).status_code == 200
+		finally:
+			sqlalchemy.event.remove(engine, "before_cursor_execute", on_execute)
+		return len(queries)
+	return do_count
+
+
+@pytest.fixture
+def break_database(app, monkeypatch):
+	"""Returns a function that makes all following queries fail. Requests get an error page instead of an exception."""
+	import sqlalchemy
+	from lorryserver.db import models
+	with app.app_context():
+		engine = models.db.engine
+
+	def on_execute(*args):
+		raise sqlalchemy.exc.OperationalError("SELECT", {}, Exception("connection lost"))
+
+	def do_break():
+		monkeypatch.setitem(app.config, "PROPAGATE_EXCEPTIONS", False)
+		sqlalchemy.event.listen(engine, "before_cursor_execute", on_execute)
+	yield do_break
+	if sqlalchemy.event.contains(engine, "before_cursor_execute", on_execute):
+		sqlalchemy.event.remove(engine, "before_cursor_execute", on_execute)
 
 
 def get_package(package_id):

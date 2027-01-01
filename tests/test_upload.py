@@ -1,10 +1,13 @@
 import hashlib
 import json
+import re
+import threading
 import uuid
 
 import pytest
 
 from conftest import get_package, stored_files, upload_form
+from sqlalchemy.exc import DataError
 from lorryserver.db import models
 
 
@@ -131,6 +134,37 @@ class TestCreate:
 		assert list(read(package_id)["files"]) == ["My_File.ocs"]
 		assert stored_files(app) == [sha1(b"a")]
 
+	@pytest.mark.xfail(reason="Known bug: non-ASCII characters are removed, and only one file is kept for each resulting name")
+	@pytest.mark.parametrize("filenames", [["戦争.ocs"], ["戦争.ocs", "平和.ocs"], ["Ä B.ocs", "A_B.ocs"]])
+	def test_files_are_not_silently_lost(self, user_client, read, filenames):
+		"""Either reject them or store all of them with a usable name."""
+		contents = {name: name.encode() for name in filenames}
+		response = user_client.post("/upload", data=upload_form(files=contents))
+		if response.status_code == 302:
+			files = read(response.location.rpartition("/")[2])["files"]
+			assert sorted(files.values()) == sorted(sha1(c) for c in contents.values())
+			assert all(re.fullmatch(r".+\.ocs", name) for name in files)
+
+	@pytest.mark.xfail(reason="Known bug: accepted by the form, but then rejected by the upload route")
+	def test_upper_case_extension(self, user_client, read):
+		assert read(upload(user_client, files={"A.OCS": b"a"}))["tags"] == [".scenario"]
+
+	@pytest.mark.xfail(reason="Known bug: not handled", raises=(ValueError, TypeError, AttributeError, DataError))
+	@pytest.mark.parametrize("fields", [
+		dict(tags="melee, race"), dict(tags='["melee"]'), dict(tags='{"a": 1}'), dict(tags=tagify("a" * 33)),
+		dict(dependencies="Library"), dict(title="NUL\0character"), dict(description=None),
+	])
+	def test_malformed_input(self, user_client, fields):
+		form = upload_form(files={"A.ocs": b"a"}, **fields)
+		form = {name: value for name, value in form.items() if value is not None}
+		assert user_client.post("/upload", data=form).status_code in (200, 302, 400)
+
+	def test_dependency_suggestions(self, user_client, make_package):
+		title = 'Öl & "Gold" <3'
+		package_id = make_package(title)
+		whitelist = re.search(r"whitelist:\s*(\[.*\]), enforceWhitelist", user_client.get("/upload").text).group(1)
+		assert json.loads(whitelist) == [dict(value="{} {}".format(package_id, title))]
+
 	def test_line_breaks_are_removed_from_description(self, user_client, read):
 		package_id = upload(user_client, description="a" * 30 + "\r\n" + "b" * 30, files={"A.ocs": b"a"})
 		assert read(package_id)["description"] == "a" * 30 + "b" * 30
@@ -248,6 +282,16 @@ class TestUpdate:
 		assert stored_files(app) == sorted([sha1(b"a"), sha1(b"new")])
 
 
+	@pytest.mark.xfail(reason="Known bug: files are stored before the tags are checked, and not removed again")
+	def test_no_unused_files_after_error(self, app, user_client, package_id, read):
+		try:
+			user_client.post("/upload/" + package_id, data=upload_form(tags=tagify("a" * 33), files={"B.ocs": b"b"}))
+		except DataError:
+			# See test_malformed_input.
+			pass
+		assert stored_files(app) == sorted(read(package_id)["files"].values())
+
+
 class TestDependencies:
 	@pytest.fixture
 	def package_id(self, make_package):
@@ -292,6 +336,27 @@ class TestDelete:
 		package_id = make_package(files={"A.ocs": b"a"})
 		make_package("Other", files={"B.ocs": b"a"})
 		upload(user_client, package_id, delete_entry="Caedes")
+		assert stored_files(app) == [sha1(b"a")]
+
+	@pytest.mark.xfail(reason="Known bug: uploads that are not finished yet are not considered")
+	def test_during_upload_of_the_same_file(self, app, user_client, moderator_client, make_package, read, monkeypatch):
+		from lorryserver.utils.resources import resource_manager
+		package_id = make_package(files={"A.ocs": b"a"})
+		store = resource_manager.store_from_file_storage
+		# In a thread, so that the deletion may also wait for the upload to finish.
+		deletion = threading.Thread(target=lambda: upload(moderator_client, package_id, delete_entry="Caedes"), daemon=True)
+
+		def store_and_delete(*args):
+			store(*args)
+			deletion.start()
+			deletion.join(timeout=2)
+		monkeypatch.setattr(resource_manager, "store_from_file_storage", store_and_delete)
+
+		other = upload(user_client, title="Other", files={"B.ocs": b"a"})
+
+		deletion.join(timeout=10)
+		assert read(package_id) is None
+		assert read(other)["files"] == {"B.ocs": sha1(b"a")}
 		assert stored_files(app) == [sha1(b"a")]
 
 	def test_needs_confirmation(self, app, user_client, make_package, read):
