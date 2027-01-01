@@ -17,6 +17,9 @@ def create_flask_application(test_config=None):
         # load the instance config, if it exists, when not testing
         app.config.from_pyfile('defaultconfig.py', silent=True)
         app.config.from_pyfile('config.py', silent=True)
+        # optional path to a further config file, e.g. used by the test suite
+        if "LORRY_CONFIG" in os.environ:
+            app.config.from_envvar('LORRY_CONFIG')
     else:
         # load the test config if passed in
         app.config.from_mapping(test_config)

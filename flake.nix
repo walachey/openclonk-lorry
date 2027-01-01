@@ -14,6 +14,11 @@
             inputsFrom = [
               self.packages.${system}.default
             ];
+            packages = [
+              pkgs.postgresql
+              pkgs.python3Packages.pytest
+              pkgs.python3Packages.pytest-cov
+            ];
           };
         })
     ) // {
