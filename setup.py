@@ -32,5 +32,6 @@ setup(
         'lorryserver': ['static/*', 'templates/*'],
     },
     install_requires=requires,
+    extras_require={'test': ['pytest', 'pytest-cov']},
     package_dir={'lorryserver': 'lorryserver/'}
 )
