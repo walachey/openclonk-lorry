@@ -5,7 +5,7 @@ import flask_login
 
 app_singleton = None
 
-def create_flask_application(test_config=None):
+def create_flask_application():
     global app_singleton
     if app_singleton is not None:
         return app_singleton
@@ -13,16 +13,12 @@ def create_flask_application(test_config=None):
     # create and configure the app
     app = flask.Flask(__name__, instance_relative_config=False)
 
-    if test_config is None:
-        # load the instance config, if it exists, when not testing
-        app.config.from_pyfile('defaultconfig.py', silent=True)
-        app.config.from_pyfile('config.py', silent=True)
-        # optional path to a further config file, e.g. used by the test suite
-        if "LORRY_CONFIG" in os.environ:
-            app.config.from_envvar('LORRY_CONFIG')
-    else:
-        # load the test config if passed in
-        app.config.from_mapping(test_config)
+    # load the instance config, if it exists
+    app.config.from_pyfile('defaultconfig.py', silent=True)
+    app.config.from_pyfile('config.py', silent=True)
+    # optional path to a further config file, e.g. used by the test suite
+    if "LORRY_CONFIG" in os.environ:
+        app.config.from_envvar('LORRY_CONFIG')
 
     # ensure the instance folder exists
     try:

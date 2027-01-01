@@ -46,9 +46,12 @@ def test_is_dependent_on(app, make_package):
 		assert not library.is_dependent_on(top)
 
 
-@pytest.mark.xfail(reason="Known bug: no constraint, so that simultaneous requests can create duplicates")
-@pytest.mark.parametrize("model, fields", [(models.User, dict(external_id=1, name="Wipf")), (models.Tag, dict(title="melee"))])
+@pytest.mark.parametrize("model, fields", [
+	pytest.param(models.User, dict(external_id=1, name="Wipf"), marks=pytest.mark.xfail(reason="Known bug: no constraint for users")),
+	pytest.param(models.Tag, dict(title="melee"), marks=pytest.mark.xfail(reason="Known bug: no constraint for tags")),
+])
 def test_unique(app, model, fields):
+	"""Without a constraint, simultaneous requests can create duplicates."""
 	with app.app_context():
 		models.db.session.add_all([model(**fields), model(**fields)])
 		with pytest.raises(sqlalchemy.exc.IntegrityError):

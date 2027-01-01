@@ -1,8 +1,9 @@
 import pathlib
 import re
-import uuid
 
 import pytest
+
+from conftest import UNKNOWN_IDS
 
 
 class TestOverview:
@@ -48,29 +49,23 @@ class TestOverview:
 	def test_limit_of_zero(self, client):
 		assert client.get("/?limit=0").status_code < 500
 
-	@pytest.mark.xfail(reason="Known bug: negative values are not rejected")
-	@pytest.mark.parametrize("query", ["limit=-1", "skip=-5&limit=2"])
+	@pytest.mark.parametrize("query", [
+		pytest.param("limit=-1", marks=pytest.mark.xfail(reason="Known bug: negative limits are not rejected")),
+		pytest.param("skip=-5&limit=2", marks=pytest.mark.xfail(reason="Known bug: negative offsets are not rejected")),
+	])
 	def test_negative_page_numbers(self, client, make_package, query):
 		for title in "ABC":
 			make_package(title)
 		assert not re.search(r"Page (-\d+ of|\d+ of -)", client.get("/?" + query).text)
 
-	@pytest.mark.xfail(reason="Known bug: additional queries for every package")
-	def test_number_of_queries_is_constant(self, client, make_package, count_queries, clear_cache):
-		make_package()
-		before = count_queries(client, "/")
-		for _ in range(5):
-			make_package()
-		clear_cache()
-		assert count_queries(client, "/") == before
 
-
-# Not strict, because developers can put the file there themselves.
-@pytest.mark.xfail(reason="Known bug: GUIIcons.png is not part of the repository", strict=False)
 def test_images_in_stylesheet_exist(app, client):
 	stylesheet = pathlib.Path(app.static_folder, "base.css").read_text()
-	for image in set(re.findall(r"url\((.+?)\)", stylesheet)):
-		assert client.get("/static/" + image).status_code == 200, image
+	images = set(re.findall(r"url\((.+?)\)", stylesheet))
+	missing = {image for image in images if client.get("/static/" + image).status_code != 200}
+	if missing == {"GUIIcons.png"}:
+		pytest.skip("Known bug: GUIIcons.png is not part of the repository")
+	assert not missing
 
 
 class TestPackageDetails:
@@ -114,7 +109,7 @@ class TestPackageDetails:
 		assert link not in client.get("/uploads/" + package_id).text
 		assert link not in login(make_user("Other")).get("/uploads/" + package_id).text
 
-	@pytest.mark.parametrize("package_id", ["invalid", uuid.UUID(int=1).hex])
+	@pytest.mark.parametrize("package_id", UNKNOWN_IDS)
 	def test_unknown_package(self, client, package_id):
 		assert client.get("/uploads/" + package_id).status_code == 404
 

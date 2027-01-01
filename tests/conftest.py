@@ -1,63 +1,41 @@
 """Shared fixtures.
 
 The models use PostgreSQL-specific types, so the tests run against a real PostgreSQL server. A temporary one is
-started for the test session. It only listens on a unix socket in a temporary directory, so that no existing
+started when the first test needs it. It only listens on a unix socket in a temporary directory, so that no existing
 database can be touched.
 """
 import io
 import os
 import pathlib
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
-import types
+import uuid
 import xml.etree.ElementTree as ElementTree
 
+import flask_login
 import pytest
 
 SSO_ENDPOINT = "https://sso.example.com/login"
 SSO_SECRET = "test sso secret"
 DESCRIPTION = "A description that is long enough to satisfy the minimum length."
 
-_base_dir = None
-_pg_ctl = None
+# Values for IDs in URLs: one that is not a UUID, and one that does not exist.
+UNKNOWN_IDS = ["invalid", uuid.UUID(int=1).hex]
 
-
-def _find_postgres_binary(name):
-	path = shutil.which(name)
-	if path:
-		return path
-	# Debian and Ubuntu do not add the server binaries to the PATH.
-	candidates = sorted(pathlib.Path("/usr/lib/postgresql").glob("*/bin/" + name))
-	if candidates:
-		return str(candidates[-1])
-	raise pytest.UsageError("The tests need the PostgreSQL server binaries, but '{}' was not found.".format(name))
+# Not below pytest's own temporary directory, as the length of unix socket paths is limited.
+_base_dir = pathlib.Path(tempfile.mkdtemp(prefix="lorry-"))
 
 
 def pytest_configure(config):
-	"""The application reads its config and connects to the database on import, so all of this has to exist before
-	any test module is imported.
-	"""
-	global _base_dir, _pg_ctl
-	if config.option.help or config.option.version:
-		return
-	initdb, pg_ctl = _find_postgres_binary("initdb"), _find_postgres_binary("pg_ctl")
-	# Not below pytest's own temporary directory, as the length of unix socket paths is limited.
-	_base_dir = pathlib.Path(tempfile.mkdtemp(prefix="lorry-"))
-	data, resources = _base_dir / "data", _base_dir / "resources"
+	"""The application reads its config on import, so it has to exist before any test module is imported."""
+	config.add_cleanup(lambda: shutil.rmtree(_base_dir, ignore_errors=True))
+	resources = _base_dir / "resources"
 	resources.mkdir()
-
-	subprocess.run([initdb, "-D", str(data), "-U", "lorry", "-A", "trust", "-E", "UTF8", "--locale=C", "--no-sync"],
-					check=True, stdout=subprocess.DEVNULL)
-	subprocess.run([pg_ctl, "-D", str(data), "-w", "-l", str(_base_dir / "postgres.log"),
-					"-o", "-c listen_addresses='' -c unix_socket_directories='{}' -c fsync=off".format(_base_dir), "start"],
-					check=True, stdout=subprocess.DEVNULL)
-	_pg_ctl = pg_ctl
-
 	config_file = _base_dir / "config.py"
-	config_file.write_text("\n".join("{} = {!r}".format(key, value) for key, value in dict(
+	write_config(
+		config_file,
 		TESTING=True,
 		DEBUG=False,
 		SECRET_KEY=b"test",
@@ -70,21 +48,41 @@ def pytest_configure(config):
 		SSO_ENDPOINT=SSO_ENDPOINT,
 		SSO_HMAC_SECRET=SSO_SECRET,
 		WTF_CSRF_ENABLED=False,
-	).items()))
+	)
 	os.environ["LORRY_CONFIG"] = str(config_file)
 
 
-def pytest_unconfigure(config):
-	if _pg_ctl:
-		subprocess.run([_pg_ctl, "-D", str(_base_dir / "data"), "-m", "immediate", "stop"], stdout=subprocess.DEVNULL)
-	if _base_dir:
-		shutil.rmtree(_base_dir, ignore_errors=True)
+def write_config(path, **settings):
+	path.write_text("\n".join("{} = {!r}".format(*item) for item in settings.items()))
+
+
+def _find_postgres_binary(name):
+	path = shutil.which(name)
+	if path:
+		return path
+	# Debian and Ubuntu do not add the server binaries to the PATH.
+	candidates = sorted(pathlib.Path("/usr/lib/postgresql").glob("*/bin/" + name))
+	if candidates:
+		return str(candidates[-1])
+	pytest.fail("The tests need the PostgreSQL server binaries, but '{}' was not found.".format(name), pytrace=False)
 
 
 @pytest.fixture(scope="session")
 def database():
-	from lorryserver.db.init_database import init_database
-	init_database()
+	"""Runs the PostgreSQL server."""
+	initdb, pg_ctl = _find_postgres_binary("initdb"), _find_postgres_binary("pg_ctl")
+	data = str(_base_dir / "data")
+	options = "-c listen_addresses='' -c unix_socket_directories='{}' -c fsync=off -c timezone=UTC".format(_base_dir)
+	subprocess.run([initdb, "-D", data, "-U", "lorry", "-A", "trust", "-E", "UTF8", "--locale=C", "--no-sync"],
+					check=True, stdout=subprocess.DEVNULL)
+	subprocess.run([pg_ctl, "-D", data, "-w", "-l", str(_base_dir / "postgres.log"), "-o", options, "start"],
+					check=True, stdout=subprocess.DEVNULL)
+	try:
+		from lorryserver.db.init_database import init_database
+		init_database()
+		yield
+	finally:
+		subprocess.run([pg_ctl, "-D", data, "-m", "immediate", "stop"], stdout=subprocess.DEVNULL)
 
 
 @pytest.fixture
@@ -101,11 +99,11 @@ def app(database):
 	resources = pathlib.Path(lorry.config["RESOURCES_PATH"])
 	shutil.rmtree(resources)
 	resources.mkdir()
+	lorry.test_client_class = flask_login.FlaskLoginClient
 	return lorry
 
 
 def _get_cache():
-	import sys
 	# "lorryserver.app" as an attribute is the Flask object and not the module.
 	return sys.modules["lorryserver.app"].cache
 
@@ -132,20 +130,16 @@ def make_user(app):
 			user = models.User(name=name, external_id=next(counter), is_moderator=is_moderator)
 			models.db.session.add(user)
 			models.db.session.commit()
-			return types.SimpleNamespace(id=user.id, name=name, external_id=user.external_id, session_id=user.get_id())
+			# Load all values again, so that they are still available without a session.
+			models.db.session.refresh(user)
+			return user
 	return make
 
 
 @pytest.fixture
 def login(app):
-	"""Returns a browser in which the given user is logged in."""
-	def do_login(user):
-		client = app.test_client()
-		with client.session_transaction() as session:
-			session["_user_id"] = user.session_id
-			session["_fresh"] = True
-		return client
-	return do_login
+	"""Returns a function that returns a browser in which the given user is logged in."""
+	return lambda user: app.test_client(user=user)
 
 
 @pytest.fixture
@@ -186,27 +180,6 @@ def make_package(app, user):
 			models.db.session.commit()
 			return package.id.hex
 	return make
-
-
-@pytest.fixture
-def starts(tmp_path):
-	"""Returns a function that checks whether the application starts with these settings in a new process. The ones
-	below that are not given have the value from defaultconfig.py.
-	"""
-	repository = pathlib.Path(__file__).parent.parent
-	defaults = runpy.run_path(str(repository / "lorryserver" / "defaultconfig.py"))
-
-	def do_start(**settings):
-		# All of them are written, so that a config.py of the developer has no influence.
-		for key in ("SECRET_KEY", "SSO_ENDPOINT", "SSO_HMAC_SECRET", "CACHE_TYPE"):
-			settings.setdefault(key, defaults.get(key))
-		settings.update(DEBUG=False, SQLALCHEMY_DATABASE_URI="postgresql://", RESOURCES_PATH=str(tmp_path))
-		config_file = tmp_path / "config.py"
-		config_file.write_text("\n".join("{} = {!r}".format(*item) for item in settings.items()))
-		process = subprocess.run([sys.executable, "-c", "import lorryserver"], cwd=repository,
-									env=dict(os.environ, LORRY_CONFIG=str(config_file)), stderr=subprocess.DEVNULL)
-		return process.returncode == 0
-	return do_start
 
 
 @pytest.fixture
@@ -252,7 +225,6 @@ def break_database(app, monkeypatch):
 
 def get_package(package_id):
 	"""Needs an application context."""
-	import uuid
 	from lorryserver.db import models
 	return models.db.session.get(models.Package, uuid.UUID(package_id))
 
@@ -273,4 +245,7 @@ def stored_files(app):
 def parse_xml(response):
 	assert response.status_code == 200
 	assert response.mimetype == "text/xml"
-	return ElementTree.fromstring(response.data)
+	root = ElementTree.fromstring(response.data)
+	# The game expects this name.
+	assert root.tag == "root"
+	return root

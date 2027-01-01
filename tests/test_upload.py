@@ -4,9 +4,10 @@ import re
 import threading
 import uuid
 
+import markupsafe
 import pytest
 
-from conftest import get_package, stored_files, upload_form
+from conftest import UNKNOWN_IDS, get_package, stored_files, upload_form
 from sqlalchemy.exc import DataError
 from lorryserver.db import models
 
@@ -20,9 +21,13 @@ def tagify(*values):
 	return json.dumps([dict(value=v) for v in values])
 
 
+def submit(client, package_id=None, **kwargs):
+	return client.post("/upload/" + package_id if package_id else "/upload", data=upload_form(**kwargs))
+
+
 def upload(client, package_id=None, **kwargs):
 	"""Expects success. Returns the ID of the package, or None if it was deleted."""
-	response = client.post("/upload/" + package_id if package_id else "/upload", data=upload_form(**kwargs))
+	response = submit(client, package_id, **kwargs)
 	assert response.status_code == 302, response.text
 	prefix, _, package_id = response.location.rpartition("/")
 	return package_id if prefix == "/uploads" else None
@@ -30,7 +35,7 @@ def upload(client, package_id=None, **kwargs):
 
 def rejected(client, package_id=None, **kwargs):
 	"""Expects that the form is shown again. Returns the page."""
-	response = client.post("/upload/" + package_id if package_id else "/upload", data=upload_form(**kwargs))
+	response = submit(client, package_id, **kwargs)
 	assert response.status_code == 200
 	return response.text
 
@@ -82,7 +87,7 @@ class TestPermissions:
 		package = read(package_id)
 		assert (package["title"], package["author"], package["owner"]) == ("Changed", "Someone", user.id)
 
-	@pytest.mark.parametrize("package_id", ["invalid", uuid.UUID(int=1).hex])
+	@pytest.mark.parametrize("package_id", UNKNOWN_IDS)
 	def test_unknown_package(self, user_client, package_id):
 		assert user_client.get("/upload/" + package_id).status_code == 400
 
@@ -134,8 +139,11 @@ class TestCreate:
 		assert list(read(package_id)["files"]) == ["My_File.ocs"]
 		assert stored_files(app) == [sha1(b"a")]
 
-	@pytest.mark.xfail(reason="Known bug: non-ASCII characters are removed, and only one file is kept for each resulting name")
-	@pytest.mark.parametrize("filenames", [["戦争.ocs"], ["戦争.ocs", "平和.ocs"], ["Ä B.ocs", "A_B.ocs"]])
+	@pytest.mark.parametrize("filenames", [
+		pytest.param(["戦争.ocs"], marks=pytest.mark.xfail(reason="Known bug: only the extension is left of the name")),
+		pytest.param(["戦争.ocs", "平和.ocs"], marks=pytest.mark.xfail(reason="Known bug: only the extension is left of both names")),
+		pytest.param(["Ä B.ocs", "A_B.ocs"], marks=pytest.mark.xfail(reason="Known bug: only one file is kept for each resulting name")),
+	])
 	def test_files_are_not_silently_lost(self, user_client, read, filenames):
 		"""Either reject them or store all of them with a usable name."""
 		contents = {name: name.encode() for name in filenames}
@@ -149,10 +157,21 @@ class TestCreate:
 	def test_upper_case_extension(self, user_client, read):
 		assert read(upload(user_client, files={"A.OCS": b"a"}))["tags"] == [".scenario"]
 
-	@pytest.mark.xfail(reason="Known bug: not handled", raises=(ValueError, TypeError, AttributeError, DataError))
 	@pytest.mark.parametrize("fields", [
-		dict(tags="melee, race"), dict(tags='["melee"]'), dict(tags='{"a": 1}'), dict(tags=tagify("a" * 33)),
-		dict(dependencies="Library"), dict(title="NUL\0character"), dict(description=None),
+		pytest.param(dict(tags="melee, race"),
+						marks=pytest.mark.xfail(reason="Known bug: tags that are not JSON", raises=json.JSONDecodeError)),
+		pytest.param(dict(tags='["melee"]'),
+						marks=pytest.mark.xfail(reason="Known bug: tags that are not objects", raises=TypeError)),
+		pytest.param(dict(tags='{"a": 1}'),
+						marks=pytest.mark.xfail(reason="Known bug: tags that are not a list", raises=TypeError)),
+		pytest.param(dict(tags=tagify("a" * 33)),
+						marks=pytest.mark.xfail(reason="Known bug: tags that are too long", raises=DataError)),
+		pytest.param(dict(dependencies="Library"),
+						marks=pytest.mark.xfail(reason="Known bug: dependencies that are not JSON", raises=json.JSONDecodeError)),
+		pytest.param(dict(title="NUL\0character"),
+						marks=pytest.mark.xfail(reason="Known bug: NUL characters", raises=ValueError)),
+		pytest.param(dict(description=None),
+						marks=pytest.mark.xfail(reason="Known bug: missing fields", raises=AttributeError)),
 	])
 	def test_malformed_input(self, user_client, fields):
 		form = upload_form(files={"A.ocs": b"a"}, **fields)
@@ -207,9 +226,15 @@ class TestUpdate:
 	def package_id(self, make_package):
 		return make_package(tags=["melee", ".scenario"], files={"A.ocs": b"a"}, long_description="Long")
 
-	def test_form_shows_current_values(self, user_client, package_id):
+	def test_form_shows_current_values(self, user_client, make_package):
+		"""Otherwise, saving the form would remove them."""
+		library = make_package("Library")
+		package_id = make_package("Siege", author="Zapper", description="Short text", long_description="Detailed text",
+									tags=["melee", ".scenario"], files={"A.ocs": b"a"}, dependencies=[library])
 		page = user_client.get("/upload/" + package_id).text
-		for text in ('value="Caedes"', 'value="melee"', "A.ocs", "Long"):
+		for value in ("Siege", "Zapper", "melee", tagify(library + " Library")):
+			assert 'value="{}"'.format(markupsafe.escape(value)) in page
+		for text in ("Short text</textarea>", "Detailed text</textarea>", "A.ocs"):
 			assert text in page
 		# Automatic tags can not be edited.
 		assert ".scenario" not in page

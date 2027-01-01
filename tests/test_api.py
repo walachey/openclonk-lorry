@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ElementTree
 
 import pytest
 
-from conftest import DESCRIPTION, parse_xml, stored_files
+from conftest import DESCRIPTION, UNKNOWN_IDS, parse_xml, stored_files
 
 
 def titles(response):
@@ -29,7 +29,7 @@ class TestPackageList:
 		assert len(root.find("resources")) == 0
 
 	def test_fields(self, client, make_package):
-		date = datetime.datetime(2026, 12, 24, 18, 30, tzinfo=datetime.timezone.utc)
+		date = datetime.datetime(2026, 12, 24, 18, 30, 15, 123456, tzinfo=datetime.timezone.utc)
 		package_id = make_package("Hazard & Friends <3", author="Zapper", long_description="Long text", tags=["melee", ".scenario"],
 									modification_date=date)
 
@@ -44,7 +44,8 @@ class TestPackageList:
 		assert entry.findtext("description") == DESCRIPTION
 		assert entry.findtext("long_description") == "Long text"
 		assert sorted(items(entry.find("tags"))) == [".scenario", "melee"]
-		assert datetime.datetime.fromisoformat(entry.findtext("updatedAt")) == date
+		# The game compares this as a string to detect updates, so the format must not change.
+		assert entry.findtext("updatedAt") == "2026-12-24T18:30:15.123456+00:00"
 
 	def test_unicode(self, client, make_package):
 		make_package("戦争と平和")
@@ -95,8 +96,10 @@ class TestPackageList:
 		assert titles(client.get("/api/uploads?tags=openclonk-9&sort=title")) == ["Both", "Only version"]
 		assert titles(client.get("/api/uploads?tags=unknown")) == []
 
-	@pytest.mark.xfail(reason="Known bug: an empty filter matches nothing")
-	@pytest.mark.parametrize("query", ["q=", "tags="])
+	@pytest.mark.parametrize("query", [
+		pytest.param("q=", marks=pytest.mark.xfail(reason="Known bug: an empty search matches nothing")),
+		pytest.param("tags=", marks=pytest.mark.xfail(reason="Known bug: an empty list of tags matches nothing")),
+	])
 	def test_empty_filters_are_ignored(self, client, make_package, query):
 		make_package("Caedes")
 		assert titles(client.get("/api/uploads?" + query)) == ["Caedes"]
@@ -112,9 +115,14 @@ class TestPackageList:
 		make_package("Bad{}title".format(character))
 		assert len(titles(client.get("/api/uploads"))) == 1
 
-	@pytest.mark.xfail(reason="Known bug: additional queries for every package")
-	@pytest.mark.parametrize("path", ["/api/uploads", "/api/uploads?tags=melee&limit=1"])
+	@pytest.mark.parametrize("path", [
+		pytest.param("/", marks=pytest.mark.xfail(reason="Known bug: additional queries for every package on the page")),
+		pytest.param("/api/uploads", marks=pytest.mark.xfail(reason="Known bug: additional queries for every returned package")),
+		pytest.param("/api/uploads?tags=melee&limit=1",
+						marks=pytest.mark.xfail(reason="Known bug: additional queries for every package with one of the tags")),
+	])
 	def test_number_of_queries_is_constant(self, client, make_package, count_queries, clear_cache, path):
+		"""Also checks the overview page, which shows the same list."""
 		make_package(tags=["melee"])
 		before = count_queries(client, path)
 		for _ in range(5):
@@ -203,7 +211,7 @@ class TestPackageDetails:
 		root = parse_xml(client.get("/api/uploads/" + package_id))
 		assert sorted(items(root.find("dependencies"))) == sorted([first, second])
 
-	@pytest.mark.parametrize("package_id", ["invalid", uuid.UUID(int=1).hex])
+	@pytest.mark.parametrize("package_id", UNKNOWN_IDS)
 	def test_unknown_package_is_empty(self, client, package_id):
 		assert len(parse_xml(client.get("/api/uploads/" + package_id))) == 0
 
@@ -220,7 +228,7 @@ class TestDownload:
 		assert response.mimetype == "application/octet-stream"
 		assert "filename=Caedes.ocs" in response.headers["Content-Disposition"]
 
-	@pytest.mark.parametrize("file_id", ["invalid", uuid.UUID(int=1).hex])
+	@pytest.mark.parametrize("file_id", UNKNOWN_IDS)
 	def test_unknown_file(self, client, file_id):
 		assert client.get("/api/files/" + file_id).status_code == 404
 
@@ -234,8 +242,11 @@ class TestDownload:
 		assert client.get("/api/files/" + file_id).status_code == 404
 
 
-@pytest.mark.xfail(reason="Known bug: all errors are treated like an unknown ID")
-@pytest.mark.parametrize("path", ["/api/uploads/{}", "/api/files/{}", "/uploads/{}"])
+@pytest.mark.parametrize("path", [
+	pytest.param("/api/uploads/{}", marks=pytest.mark.xfail(reason="Known bug: all errors are treated like an unknown package")),
+	pytest.param("/api/files/{}", marks=pytest.mark.xfail(reason="Known bug: all errors are treated like an unknown file")),
+	pytest.param("/uploads/{}", marks=pytest.mark.xfail(reason="Known bug: all errors are treated like an unknown package")),
+])
 def test_database_errors_are_reported(client, break_database, path):
 	"""Otherwise, existing packages seem to be gone while the database is not available."""
 	break_database()
