@@ -15,7 +15,7 @@ requires = [
 	"Flask-Caching",
 	"is-safe-url",
 	"passlib",
-	"dicttoxml",
+	"dicttoxml>=1.7.11",
 	"python-slugify",
 ]
 
